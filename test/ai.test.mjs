@@ -300,3 +300,100 @@ test("Expired products are not sent to Gemini and invalid criteria never consume
   assert.equal(response.status, 201);
   assert.ok(!sent.contents[0].parts[0].text.includes('"id":"courgette"'));
 });
+test("AI recipe image generation stores, caches and isolates dish photos", async (t) => {
+  let imgCalls = 0;
+  const fakePng = Buffer.alloc(420, 0x89).toString("base64");
+  const app = await setup(t, {
+    geminiKey: "test-img-key",
+    dailyLimit: 3,
+    fetchImpl: async (url) => {
+      if (url.includes("gemini-2.5-flash-image:generateContent")) {
+        imgCalls++;
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { inlineData: { mimeType: "image/png", data: fakePng } },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return provider(sample);
+    },
+  });
+  const base = "http://127.0.0.1:" + app.server.address().port;
+  const a = await app.register("a@example.com");
+  const b = await app.register("b@example.com");
+  const created = await app.request("/api/ai/generate", {
+    method: "POST",
+    cookie: a,
+    body: {},
+  });
+  assert.equal(created.status, 201);
+  const imgRes = await app.request(
+    `/api/ai/recipes/${created.data.id}/image`,
+    { method: "POST", cookie: a, body: {} },
+  );
+  assert.equal(imgRes.status, 201);
+  assert.equal(imgCalls, 1);
+
+  // Cached second call does not invoke Gemini again
+  const cachedImg = await app.request(
+    `/api/ai/recipes/${created.data.id}/image`,
+    { method: "POST", cookie: a, body: {} },
+  );
+  assert.equal(cachedImg.status, 200);
+  assert.equal(cachedImg.data.cached, true);
+  assert.equal(imgCalls, 1);
+
+  // Recipe list now exposes imageUrl
+  const listed = (await app.request("/api/recipes", { cookie: a })).data.find(
+    (r) => r.id === created.data.id,
+  );
+  assert.ok(listed.imageUrl.startsWith(`/api/ai/recipes/${created.data.id}/image`));
+
+  // Binary image endpoint works for owner and returns 404 for another user
+  const binA = await fetch(`${base}/api/ai/recipes/${created.data.id}/image`, {
+    headers: { Cookie: a },
+  });
+  assert.equal(binA.status, 200);
+  assert.equal(binA.headers.get("content-type"), "image/png");
+  assert.equal((await binA.arrayBuffer()).byteLength, 420);
+
+  const binB = await fetch(`${base}/api/ai/recipes/${created.data.id}/image`, {
+    headers: { Cookie: b },
+  });
+  assert.equal(binB.status, 404);
+
+  // Automatic generation with includeImage:true + fallback when Gemini image returns 429
+  const fallbackApp = await setup(t, {
+    geminiKey: "free-tier-key",
+    fetchImpl: async (url) => {
+      if (url.includes("gemini-2.5-flash-image:generateContent")) {
+        return { ok: false, status: 429, json: async () => ({}) };
+      }
+      if (url.includes("image.pollinations.ai")) {
+        return {
+          ok: true,
+          headers: new Map([["content-type", "image/jpeg"]]),
+          arrayBuffer: async () => Buffer.alloc(512, 0xff),
+        };
+      }
+      return provider(sample);
+    },
+  });
+  const cCookie = await fallbackApp.register("auto@example.com");
+  const autoGen = await fallbackApp.request("/api/ai/generate", {
+    method: "POST",
+    cookie: cCookie,
+    body: { includeImage: true },
+  });
+  assert.equal(autoGen.status, 201);
+  assert.equal(autoGen.data.imageUrl, `/api/ai/recipes/${autoGen.data.id}/image`);
+});

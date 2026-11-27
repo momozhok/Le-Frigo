@@ -11,7 +11,14 @@ import { dirname, join, resolve, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { recipes, matchRecipes } from "./recipes.mjs";
 import { catalog as ingredients, categories, normalize } from "./catalog.mjs";
-import { generateRecipe, DEFAULT_MODEL } from "./gemini.mjs";
+import {
+  generateRecipe,
+  generateRecipeImage,
+  DEFAULT_MODEL,
+  DEFAULT_IMAGE_MODEL,
+  DEFAULT_HF_IMAGE_MODEL,
+  DEFAULT_CF_IMAGE_MODEL,
+} from "./gemini.mjs";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const hash = (s) => createHash("sha256").update(s).digest("hex");
@@ -26,6 +33,12 @@ export function createApp({
   secureCookies = process.env.SECURE_COOKIES === "true",
   geminiKey = process.env.GEMINI_API_KEY || "",
   geminiModel = process.env.GEMINI_MODEL || DEFAULT_MODEL,
+  geminiImageModel = process.env.GEMINI_IMAGE_MODEL || DEFAULT_IMAGE_MODEL,
+  hfToken = process.env.HF_TOKEN || "",
+  hfImageModel = process.env.HF_IMAGE_MODEL || DEFAULT_HF_IMAGE_MODEL,
+  cfAccountId = process.env.CF_ACCOUNT_ID || "",
+  cfApiToken = process.env.CF_API_TOKEN || "",
+  cfImageModel = process.env.CF_IMAGE_MODEL || DEFAULT_CF_IMAGE_MODEL,
   dailyLimit = Math.max(
     1,
     Math.min(10, Number(process.env.AI_DAILY_LIMIT) || 10),
@@ -44,11 +57,13 @@ export function createApp({
  CREATE TABLE IF NOT EXISTS custom_ingredients(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,id TEXT NOT NULL,name TEXT NOT NULL,category TEXT NOT NULL,normalized TEXT NOT NULL,PRIMARY KEY(user_id,id),UNIQUE(user_id,normalized));
  CREATE TABLE IF NOT EXISTS ai_recipes(id TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,signature TEXT NOT NULL,recipe TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
  CREATE INDEX IF NOT EXISTS ai_recipes_owner ON ai_recipes(user_id,signature);
+ CREATE TABLE IF NOT EXISTS ai_recipe_images(recipe_id TEXT PRIMARY KEY REFERENCES ai_recipes(id) ON DELETE CASCADE,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,mime_type TEXT NOT NULL,data BLOB NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
  CREATE TABLE IF NOT EXISTS ai_usage(day TEXT PRIMARY KEY,used INTEGER NOT NULL);`);
   const limits = new Map();
   const stmt = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   let generating = false;
+  let generatingImage = false;
   const dictionaryFor = (id) => [
     ...ingredients,
     ...stmt(
@@ -60,11 +75,23 @@ export function createApp({
       emoji: categories.find((c) => c.id === i.category)?.emoji || "🧺",
     })),
   ];
-  const savedRecipes = (id) =>
-    stmt(
+  const savedRecipes = (id) => {
+    const imgVersions = new Map(
+      stmt(
+        "SELECT recipe_id,created_at FROM ai_recipe_images WHERE user_id=?",
+        id,
+      ).map((x) => [x.recipe_id, String(x.created_at || "1").replace(/\D/g, "")]),
+    );
+    return stmt(
       "SELECT recipe FROM ai_recipes WHERE user_id=? ORDER BY created_at DESC,id",
       id,
-    ).map((r) => JSON.parse(r.recipe));
+    ).map((r) => {
+      const parsed = JSON.parse(r.recipe);
+      if (imgVersions.has(parsed.id))
+        parsed.imageUrl = `/api/ai/recipes/${parsed.id}/image?v=${imgVersions.get(parsed.id)}`;
+      return parsed;
+    });
+  };
   const usage = () => {
     const day = new Date().toISOString().slice(0, 10);
     const used =
@@ -76,6 +103,7 @@ export function createApp({
       remaining: Math.max(0, dailyLimit - used),
       configured: Boolean(geminiKey),
       model: geminiModel,
+      imageModel: geminiImageModel,
     };
   };
   function userFor(req) {
@@ -155,6 +183,7 @@ export function createApp({
         if (!file.startsWith(base + "/") && !file.startsWith(base + "\\"))
           throw new ApiError(404, "Page introuvable.");
         if (!existsSync(file)) throw new ApiError(404, "Page introuvable.");
+        const ext = extname(file);
         const mime =
           {
             ".html": "text/html; charset=utf-8",
@@ -162,11 +191,13 @@ export function createApp({
             ".js": "text/javascript; charset=utf-8",
             ".webp": "image/webp",
             ".png": "image/png",
+            ".jpg": "image/jpeg",
             ".svg": "image/svg+xml",
-          }[extname(file)] || "application/octet-stream";
+          }[ext] || "application/octet-stream";
+        const isImg = [".webp", ".png", ".jpg", ".svg"].includes(ext);
         res.writeHead(200, {
           "Content-Type": mime,
-          "Cache-Control": "no-cache",
+          "Cache-Control": isImg ? "public, max-age=3600" : "no-cache",
         });
         return res.end(method === "HEAD" ? undefined : readFileSync(file));
       }
@@ -301,16 +332,45 @@ export function createApp({
       if (path === "/api/ai/generate" && method === "POST") {
         const b = await body(req),
           time = b.time ?? 0,
-          vegetarian = b.vegetarian ?? false;
+          vegetarian = b.vegetarian ?? false,
+          includeImage = Boolean(b.includeImage);
         if (
           !Number.isInteger(time) ||
           time < 0 ||
           time > 240 ||
           typeof vegetarian !== "boolean" ||
-          (b.fresh !== undefined && typeof b.fresh !== "boolean")
+          (b.fresh !== undefined && typeof b.fresh !== "boolean") ||
+          (b.includeImage !== undefined && typeof b.includeImage !== "boolean")
         )
           throw new ApiError(400, "Préférences invalides.");
         const dictionary = dictionaryFor(user.id);
+        const buildAndStoreImage = async (recipeId, recipeObj) => {
+          const ingredientNames = (recipeObj.ingredients || []).map(
+            (i) => dictionary.find((x) => x.id === i.id)?.name || i.id,
+          );
+          const img = await generateRecipeImage({
+            apiKey: geminiKey,
+            textModel: geminiModel,
+            imageModel: geminiImageModel,
+            hfToken,
+            hfImageModel,
+            cfAccountId,
+            cfApiToken,
+            cfImageModel,
+            title: recipeObj.title,
+            imagePrompt: recipeObj.imagePrompt || "",
+            ingredientNames,
+            fetchImpl,
+          });
+          run(
+            "INSERT INTO ai_recipe_images(recipe_id,user_id,mime_type,data) VALUES(?,?,?,?) ON CONFLICT(recipe_id) DO UPDATE SET mime_type=excluded.mime_type,data=excluded.data,created_at=CURRENT_TIMESTAMP",
+            recipeId,
+            user.id,
+            img.mimeType,
+            img.buffer,
+          );
+          return `/api/ai/recipes/${recipeId}/image`;
+        };
         const pantry = stmt(
           "SELECT ingredient_id,quantity FROM pantry WHERE user_id=? AND (expires IS NULL OR expires>=?) ORDER BY ingredient_id",
           user.id,
@@ -336,11 +396,37 @@ export function createApp({
         );
         const cached = db
           .prepare(
-            "SELECT id FROM ai_recipes WHERE user_id=? AND signature=? ORDER BY created_at DESC LIMIT 1",
+            "SELECT id,recipe FROM ai_recipes WHERE user_id=? AND signature=? ORDER BY created_at DESC LIMIT 1",
           )
           .get(user.id, signature);
-        if (cached && !b.fresh)
-          return send(200, { id: cached.id, cached: true, ...usage() });
+        if (cached && !b.fresh) {
+          let imageUrl = db
+            .prepare(
+              "SELECT recipe_id FROM ai_recipe_images WHERE recipe_id=? AND user_id=?",
+            )
+            .get(cached.id, user.id)
+            ? `/api/ai/recipes/${cached.id}/image`
+            : null;
+          if (includeImage && !imageUrl && !generatingImage) {
+            generatingImage = true;
+            try {
+              imageUrl = await buildAndStoreImage(
+                cached.id,
+                JSON.parse(cached.recipe),
+              );
+            } catch {
+              imageUrl = null;
+            } finally {
+              generatingImage = false;
+            }
+          }
+          return send(200, {
+            id: cached.id,
+            cached: true,
+            imageUrl,
+            ...usage(),
+          });
+        }
         if (!geminiKey)
           throw new ApiError(
             503,
@@ -382,9 +468,120 @@ export function createApp({
             signature,
             JSON.stringify(recipe),
           );
-          return send(201, { id, cached: false, ...usage() });
+          let imageUrl = null;
+          if (includeImage) {
+            generatingImage = true;
+            try {
+              imageUrl = await buildAndStoreImage(id, recipe);
+            } catch {
+              imageUrl = null;
+            } finally {
+              generatingImage = false;
+            }
+          }
+          return send(201, { id, cached: false, imageUrl, ...usage() });
         } finally {
           generating = false;
+        }
+      }
+      const aiImgMatch = path.match(
+        /^\/api\/ai\/recipes\/(ai-[a-f0-9]{10,40})\/image$/,
+      );
+      if (aiImgMatch && ["GET", "HEAD"].includes(method)) {
+        const row = db
+          .prepare(
+            "SELECT mime_type,data FROM ai_recipe_images WHERE recipe_id=? AND user_id=?",
+          )
+          .get(aiImgMatch[1], user.id);
+        if (!row) throw new ApiError(404, "Illustration introuvable.");
+        const buf = Buffer.from(row.data);
+        res.writeHead(200, {
+          "Content-Type": row.mime_type,
+          "Cache-Control": "private, max-age=86400",
+          "Content-Length": buf.length,
+        });
+        return res.end(method === "HEAD" ? undefined : buf);
+      }
+      if (aiImgMatch && method === "POST") {
+        const recipeId = aiImgMatch[1];
+        const b = await body(req);
+        if (b.fresh !== undefined && typeof b.fresh !== "boolean")
+          throw new ApiError(400, "Préférences invalides.");
+        const saved = db
+          .prepare("SELECT recipe FROM ai_recipes WHERE id=? AND user_id=?")
+          .get(recipeId, user.id);
+        if (!saved) throw new ApiError(404, "Recette introuvable.");
+        const existingImg = db
+          .prepare(
+            "SELECT recipe_id FROM ai_recipe_images WHERE recipe_id=? AND user_id=?",
+          )
+          .get(recipeId, user.id);
+        if (existingImg && !b.fresh) {
+          return send(200, {
+            id: recipeId,
+            cached: true,
+            imageUrl: `/api/ai/recipes/${recipeId}/image`,
+            ...usage(),
+          });
+        }
+        if (!geminiKey)
+          throw new ApiError(
+            503,
+            "Configure la clé Gemini pour générer une illustration.",
+          );
+        if (generatingImage)
+          throw new ApiError(
+            409,
+            "Une illustration est déjà en préparation. Patiente quelques secondes.",
+          );
+        if (existingImg && b.fresh) {
+          const status = usage();
+          if (status.remaining <= 0)
+            throw new ApiError(
+              429,
+              "Les essais du jour sont épuisés pour créer une nouvelle illustration.",
+            );
+          run(
+            "INSERT INTO ai_usage VALUES(?,1) ON CONFLICT(day) DO UPDATE SET used=used+1",
+            status.day,
+          );
+        }
+        generatingImage = true;
+        try {
+          const parsed = JSON.parse(saved.recipe);
+          const dict = dictionaryFor(user.id);
+          const ingredientNames = (parsed.ingredients || []).map(
+            (i) => dict.find((x) => x.id === i.id)?.name || i.id,
+          );
+          const img = await generateRecipeImage({
+            apiKey: geminiKey,
+            textModel: geminiModel,
+            imageModel: geminiImageModel,
+            hfToken,
+            hfImageModel,
+            cfAccountId,
+            cfApiToken,
+            cfImageModel,
+            title: parsed.title,
+            imagePrompt: parsed.imagePrompt || "",
+            ingredientNames,
+            fetchImpl,
+          });
+          run(
+            "INSERT INTO ai_recipe_images(recipe_id,user_id,mime_type,data) VALUES(?,?,?,?) ON CONFLICT(recipe_id) DO UPDATE SET mime_type=excluded.mime_type,data=excluded.data,created_at=CURRENT_TIMESTAMP",
+            recipeId,
+            user.id,
+            img.mimeType,
+            img.buffer,
+          );
+          return send(201, {
+            id: recipeId,
+            cached: false,
+            imageUrl: `/api/ai/recipes/${recipeId}/image?v=${Date.now()}`,
+            ...usage(),
+          });
+        } finally {
+          generatingImage = false;
         }
       }
       if (path === "/api/auth/logout" && method === "POST") {
