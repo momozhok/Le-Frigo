@@ -216,7 +216,7 @@ async function translateDishToEnglish({
     if (txt && !txt.includes("ingredients") && txt.length >= 10) {
       return txt.slice(0, 220);
     }
-  } catch {}
+  } catch { }
   return "";
 }
 
@@ -292,7 +292,7 @@ export async function generateRecipeImage({
           }
         }
       }
-    } catch {}
+    } catch { }
   }
 
   // 2. Cloudflare Workers AI Free Tier (@cf/black-forest-labs/flux-1-schnell — 100% free daily quota)
@@ -335,7 +335,7 @@ export async function generateRecipeImage({
           }
         }
       }
-    } catch {}
+    } catch { }
   }
 
   // 3. Hugging Face Free Inference Router (black-forest-labs/FLUX.1-schnell, fallback SDXL)
@@ -377,7 +377,7 @@ export async function generateRecipeImage({
             }
           }
         }
-      } catch {}
+      } catch { }
     }
   }
 
@@ -408,7 +408,7 @@ export async function generateRecipeImage({
           }
         }
       }
-    } catch {}
+    } catch { }
   }
 
   throw new GenerationError(
