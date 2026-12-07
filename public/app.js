@@ -40,6 +40,7 @@ const state = {
   favorites: [],
   groceries: [],
   page: "kitchen",
+  mobileKitchenView: "pantry",
   time: 0,
   vegetarian: false,
   limit: 6,
@@ -53,6 +54,7 @@ const state = {
 };
 
 const modal = $("#modal");
+const phoneLayout = matchMedia("(max-width: 640px)");
 let toastTimeout,
   toastHideTimeout,
   timerInterval,
@@ -352,6 +354,44 @@ function categoryBrowserHtml() {
     .join("")}</div>`;
 }
 
+function durationFilters(view) {
+  const titleId = `duration-${view}`;
+  const options = [
+    [15, "15 min"],
+    [30, "30 min"],
+    [0, "Peu importe"],
+  ];
+  return `<h3 id="${titleId}">J’ai combien de temps ?</h3><div class="pills" role="group" aria-labelledby="${titleId}">${options
+    .map(
+      ([minutes, label]) =>
+        `<button type="button" id="${titleId}-${minutes}" class="pill ${state.time === minutes ? "active" : ""}" data-time="${minutes}" aria-pressed="${state.time === minutes}">${label}</button>`,
+    )
+    .join("")}</div>`;
+}
+
+function kitchenSwitcher() {
+  const views = [
+    ["pantry", "Mon frigo"],
+    ["recipes", "Recettes"],
+  ];
+  return `<div class="kitchen-switcher" role="group" aria-label="Dans ma cuisine">${views
+    .map(
+      ([view, label]) =>
+        `<button type="button" id="show-${view}" data-kitchen-view="${view}" aria-controls="kitchen-${view}" aria-pressed="${state.mobileKitchenView === view}">${label}</button>`,
+    )
+    .join("")}</div>`;
+}
+
+function showKitchenView(view) {
+  const workspace = $(".workspace");
+  if (!workspace) return;
+  state.mobileKitchenView = view;
+  workspace.dataset.mobileView = view;
+  workspace.querySelectorAll("[data-kitchen-view]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.kitchenView === view));
+  });
+}
+
 function resultsBodyHtml() {
   const list = filteredRecipes();
   const readyCount = state.recipes.filter((r) => r.missing.length === 0).length;
@@ -367,7 +407,7 @@ function resultsBodyHtml() {
     queryIng
       ? `Idées avec : ${escape(queryIng.name.toLocaleLowerCase("fr"))}`
       : "Tu as déjà de quoi te régaler."
-  }</h2><p>${list.length} recette${list.length > 1 ? "s" : ""} affichée${list.length > 1 ? "s" : ""} · huile, sel et poivre du placard.</p></div></div><div class="results-toolbar"><div class="search recipe-filter-search">${ICON.search}<input id="recipe-search" type="search" placeholder="Filtrer un plat ou ingrédient…" aria-label="Filtrer les recettes" autocomplete="off" value="${escape(state.recipeSearch)}">${state.recipeSearch ? '<button type="button" class="search-clear" data-action="clear-recipe-search" aria-label="Effacer la recherche">×</button>' : ""}</div><div class="pills"><button type="button" class="pill ${!state.vegetarian && !state.onlyAvailable ? "active" : ""}" data-filter="all" aria-pressed="${!state.vegetarian && !state.onlyAvailable}">Tout</button><button type="button" class="pill ${state.onlyAvailable ? "active" : ""}" data-action="toggle-available" aria-pressed="${state.onlyAvailable}">Prêt à cuisiner (${readyCount})</button><button type="button" class="pill ${state.vegetarian ? "active" : ""}" data-filter="vegetarian" aria-pressed="${state.vegetarian}">Végétarien</button>${queryIng ? `<button type="button" class="pill active" data-action="clear-query" aria-label="Retirer le filtre ${escape(queryIng.name)}">${escape(queryIng.name)} ×</button>` : ""}</div></div>${
+  }</h2><p>${list.length} recette${list.length > 1 ? "s" : ""} affichée${list.length > 1 ? "s" : ""} · huile, sel et poivre du placard.</p></div></div><div class="mobile-duration">${durationFilters("recipes")}</div><div class="results-toolbar"><div class="search recipe-filter-search">${ICON.search}<input id="recipe-search" type="search" placeholder="Filtrer un plat ou ingrédient…" aria-label="Filtrer les recettes" autocomplete="off" value="${escape(state.recipeSearch)}">${state.recipeSearch ? '<button type="button" class="search-clear" data-action="clear-recipe-search" aria-label="Effacer la recherche">×</button>' : ""}</div><div class="pills"><button type="button" class="pill ${!state.vegetarian && !state.onlyAvailable ? "active" : ""}" data-filter="all" aria-pressed="${!state.vegetarian && !state.onlyAvailable}">Tout</button><button type="button" class="pill ${state.onlyAvailable ? "active" : ""}" data-action="toggle-available" aria-pressed="${state.onlyAvailable}">Prêt à cuisiner (${readyCount})</button><button type="button" class="pill ${state.vegetarian ? "active" : ""}" data-filter="vegetarian" aria-pressed="${state.vegetarian}">Végétarien</button>${queryIng ? `<button type="button" class="pill active" data-action="clear-query" aria-label="Retirer le filtre ${escape(queryIng.name)}">${escape(queryIng.name)} ×</button>` : ""}</div></div>${
     list.length
       ? `<div class="recipe-grid">${list.slice(0, state.limit).map(card).join("")}</div>${
           list.length > state.limit
@@ -409,7 +449,7 @@ function render() {
               "Ton carnet attend ses premières recettes.",
               "Touche le cœur sur une recette pour la retrouver ici à tout moment.",
               "Explorer les recettes",
-              "kitchen",
+              "recipe-ideas",
             )
       }`;
     return;
@@ -417,18 +457,7 @@ function render() {
 
   const orderedPantry = sortedPantry();
   $("#app").innerHTML =
-    `<div class="workspace"><aside class="pantry" aria-label="Mon frigo"><div class="pantry-head"><h2>Dans mon frigo</h2><span class="count">${state.pantry.length} ingrédient${state.pantry.length > 1 ? "s" : ""}</span></div><button type="button" class="catalog-toggle text-link" data-action="browse" aria-expanded="${state.browsing}">${state.browsing ? "Fermer les familles ×" : "Explorer les 12 familles ↗"}</button><div id="category-browser">${categoryBrowserHtml()}</div><div class="search">${ICON.search}<input id="ingredient-search" type="search" placeholder="Ajouter un ingrédient…" aria-label="Rechercher un ingrédient" autocomplete="off" aria-controls="suggestions" value="${escape(state.search)}">${state.search ? '<button type="button" class="search-clear" data-action="clear-ingredient-search" aria-label="Effacer">×</button>' : ""}</div><div id="suggestions"></div><div class="pantry-list">${orderedPantry.length ? orderedPantry.map(pantryRow).join("") : '<div class="pantry-empty"><p>Ton frigo est vide pour l’instant. Recherche un produit ci-dessus ou explore les familles.</p></div>'}</div><p class="helper">Astuce : touche un ingrédient pour préciser sa quantité ou sa date limite.</p><div class="pantry-bottom"><h3>J’ai combien de temps ?</h3><div class="pills">${[
-      [15, "15 min"],
-      [30, "30 min"],
-      [0, "Peu importe"],
-    ]
-      .map(
-        ([v, label]) =>
-          `<button type="button" class="pill ${state.time === v ? "active" : ""}" data-time="${v}" aria-pressed="${state.time === v}">${label}</button>`,
-      )
-      .join(
-        "",
-      )}</div><button type="button" class="primary wide" data-action="find">Voir mes recettes →</button><p class="tagline">Moins de gaspillage, plus de bonnes idées.</p></div></aside><section class="results">${aiPanel()}<div id="results-body">${resultsBodyHtml()}</div>${antiwaste()}</section></div>`;
+    `<div class="workspace" data-mobile-view="${state.mobileKitchenView}">${kitchenSwitcher()}<aside id="kitchen-pantry" class="pantry" aria-label="Mon frigo"><div class="pantry-head"><h2>Dans mon frigo</h2><span class="count">${state.pantry.length} ingrédient${state.pantry.length > 1 ? "s" : ""}</span></div><button type="button" class="catalog-toggle text-link" data-action="browse" aria-expanded="${state.browsing}">${state.browsing ? "Fermer les familles ×" : "Explorer les 12 familles ↗"}</button><div id="category-browser">${categoryBrowserHtml()}</div><div class="search">${ICON.search}<input id="ingredient-search" type="search" placeholder="Ajouter un ingrédient…" aria-label="Rechercher un ingrédient" autocomplete="off" aria-controls="suggestions" value="${escape(state.search)}">${state.search ? '<button type="button" class="search-clear" data-action="clear-ingredient-search" aria-label="Effacer">×</button>' : ""}</div><div id="suggestions"></div><div class="pantry-list">${orderedPantry.length ? orderedPantry.map(pantryRow).join("") : '<div class="pantry-empty"><p>Ton frigo est vide pour l’instant. Recherche un produit ci-dessus ou explore les familles.</p></div>'}</div><p class="helper">Astuce : touche un ingrédient pour préciser sa quantité ou sa date limite.</p><div class="pantry-bottom"><div class="desktop-duration">${durationFilters("pantry")}</div><button type="button" class="primary wide" data-action="find">Voir mes recettes →</button><p class="tagline">Moins de gaspillage, plus de bonnes idées.</p></div></aside><section id="kitchen-recipes" class="results" aria-label="Recettes">${aiPanel()}<div id="results-body">${resultsBodyHtml()}</div>${antiwaste()}</section></div>`;
 
   if (state.search || state.browsing || state.category) {
     showSuggestions(state.search);
@@ -687,6 +716,8 @@ document.addEventListener("click", async (e) => {
   try {
     if (b.dataset.page) return await navigate(b.dataset.page);
 
+    if (b.dataset.kitchenView) return showKitchenView(b.dataset.kitchenView);
+
     if (b.dataset.category !== undefined) {
       state.category = b.dataset.category;
       const target = $("#category-browser");
@@ -896,7 +927,8 @@ document.addEventListener("click", async (e) => {
       state.onlyAvailable = false;
       state.limit = 6;
       await refresh();
-      $(".results")?.scrollIntoView({ behavior: "smooth" });
+      const results = phoneLayout.matches ? $("#results-body") : $(".results");
+      results?.scrollIntoView({ block: "start" });
       return;
     }
 
@@ -940,6 +972,7 @@ document.addEventListener("click", async (e) => {
         state.category = "";
         state.search = "";
         state.recipeSearch = "";
+        state.mobileKitchenView = "pantry";
         close();
         render();
         toast("À bientôt en cuisine !");
@@ -948,8 +981,13 @@ document.addEventListener("click", async (e) => {
         state.limit = 6;
         state.query = "";
         await refresh();
-        if (innerWidth < 821)
-          $(".results")?.scrollIntoView({ behavior: "smooth" });
+        if (phoneLayout.matches) {
+          showKitchenView("recipes");
+          $("#show-recipes")?.focus({ preventScroll: true });
+          $(".workspace")?.scrollIntoView({ block: "start" });
+        } else if (innerWidth < 821) {
+          $(".results")?.scrollIntoView({ block: "start" });
+        }
         return;
       case "more":
         state.limit += 6;
@@ -964,6 +1002,9 @@ document.addEventListener("click", async (e) => {
         state.query = "";
         state.recipeSearch = "";
         return await refresh();
+      case "recipe-ideas":
+        state.mobileKitchenView = "recipes";
+        return await navigate("kitchen");
       case "kitchen":
         return await navigate("kitchen");
       case "finish":
